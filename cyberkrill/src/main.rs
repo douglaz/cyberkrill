@@ -1109,6 +1109,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     // Initialize rustls crypto provider for TLS connections (required for Electrum)
+    #[allow(deprecated)]
     if rustls::crypto::ring::default_provider()
         .install_default()
         .is_err()
