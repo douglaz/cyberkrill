@@ -43,8 +43,8 @@ strum = { version = "0.27", features = ["derive"] }
 strum_macros = "0.27"
 # BDK wallet support
 bdk_wallet = "2.2.0"
-bdk_electrum = { version = "0.23.2", default-features = false, features = ["use-rustls"] }
-bdk_esplora = { version = "0.22.1", default-features = false, features = ["blocking", "blocking-https-rustls"] }
+bdk_electrum = { version = "0.24.1", default-features = false, features = ["use-rustls"] }
+bdk_esplora = { version = "0.22.3", default-features = false, features = ["async-https-rustls", "tokio"] }
 # frozenkrill support
 frozenkrill-core = { git = "https://github.com/planktonlabs/frozenkrill", rev = "c6883ec2daf9886f96106815528b7052eecaf5b4", optional = true }
 # Coldcard hardware wallet support

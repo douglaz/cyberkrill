@@ -1,10 +1,12 @@
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
+use bdk_esplora::esplora_client::AsyncClient;
 use bdk_wallet::{KeychainKind, Wallet};
 use bitcoin::{Amount, FeeRate, Network, OutPoint, Psbt, ScriptBuf, Txid};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::str::FromStr;
+use std::time::Duration;
 use tracing::{debug, warn};
 
 /// UTXO information returned by BDK wallet
@@ -299,6 +301,19 @@ pub async fn scan_and_list_utxos_bitcoind(
     Ok(all_utxos)
 }
 
+/// Longest wait for one Esplora request, so a server that stops answering cannot hang a scan
+const ESPLORA_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Create an Esplora client that does not reveal the queried script when it is redirected
+fn new_esplora_client(url: &str) -> Result<AsyncClient> {
+    let client = reqwest::Client::builder()
+        .timeout(ESPLORA_REQUEST_TIMEOUT)
+        .referer(false)
+        .build()
+        .context("Failed to create Esplora client")?;
+    Ok(AsyncClient::from_client(url.to_string(), client))
+}
+
 /// Scan blockchain for UTXOs using BDK wallet with Esplora backend
 pub async fn scan_and_list_utxos_esplora(
     descriptor: &str,
@@ -306,13 +321,13 @@ pub async fn scan_and_list_utxos_esplora(
     esplora_url: &str,
     stop_gap: u32,
 ) -> Result<Vec<BdkUtxo>> {
-    use bdk_esplora::{EsploraExt, esplora_client};
+    use bdk_esplora::EsploraAsyncExt;
 
     let descriptors = expand_multipath_descriptor(descriptor);
     let mut all_utxos = Vec::new();
 
     // Create Esplora client once for all descriptors
-    let client = esplora_client::Builder::new(esplora_url).build_blocking();
+    let client = new_esplora_client(esplora_url)?;
 
     for desc in &descriptors {
         // Create wallet with only external descriptor - fail fast on invalid descriptor
@@ -335,6 +350,7 @@ pub async fn scan_and_list_utxos_esplora(
         // Perform the scan with Esplora - fail fast on scan errors
         let update = client
             .full_scan(request, stop_gap as usize, 10)
+            .await
             .with_context(|| format!("Failed to scan with Esplora for descriptor '{desc}'"))?;
 
         // Apply the update to the wallet - fail fast on update errors
@@ -541,11 +557,11 @@ pub async fn create_psbt_bdk(
         utxos
     } else if backend.starts_with("esplora://") {
         let url = backend.strip_prefix("esplora://").unwrap();
-        use bdk_esplora::{EsploraExt, esplora_client};
+        use bdk_esplora::EsploraAsyncExt;
 
-        let client = esplora_client::Builder::new(url).build_blocking();
+        let client = new_esplora_client(url)?;
         let request = wallet.start_full_scan().build();
-        let update = client.full_scan(request, 200, 10)?;
+        let update = client.full_scan(request, 200, 10).await?;
         wallet.apply_update(update)?;
 
         // Now get the UTXOs from the synced wallet
@@ -683,11 +699,11 @@ pub async fn create_funded_psbt_bdk(
         wallet.apply_update(update)?;
     } else if backend.starts_with("esplora://") {
         let url = backend.strip_prefix("esplora://").unwrap();
-        use bdk_esplora::{EsploraExt, esplora_client};
+        use bdk_esplora::EsploraAsyncExt;
 
-        let client = esplora_client::Builder::new(url).build_blocking();
+        let client = new_esplora_client(url)?;
         let request = wallet.start_full_scan().build();
-        let update = client.full_scan(request, 200, 10)?;
+        let update = client.full_scan(request, 200, 10).await?;
         wallet.apply_update(update)?;
     } else if backend.starts_with("bitcoind://") {
         // For Bitcoin Core, we'll use the existing RPC approach
@@ -801,11 +817,11 @@ pub async fn move_utxos_bdk(
         utxos
     } else if backend.starts_with("esplora://") {
         let url = backend.strip_prefix("esplora://").unwrap();
-        use bdk_esplora::{EsploraExt, esplora_client};
+        use bdk_esplora::EsploraAsyncExt;
 
-        let client = esplora_client::Builder::new(url).build_blocking();
+        let client = new_esplora_client(url)?;
         let request = wallet.start_full_scan().build();
-        let update = client.full_scan(request, 200, 10)?;
+        let update = client.full_scan(request, 200, 10).await?;
         wallet.apply_update(update)?;
 
         // Now get the UTXOs from the synced wallet
@@ -947,6 +963,30 @@ mod tests {
     use crate::bitcoin_rpc::AmountInput;
     use bitcoin::WPubkeyHash;
     use bitcoin::hashes::Hash;
+
+    #[tokio::test]
+    async fn test_esplora_redirect_does_not_send_referer() -> Result<()> {
+        let mut target = mockito::Server::new_async().await;
+        let height = target
+            .mock("GET", "/height")
+            .match_header("referer", mockito::Matcher::Missing)
+            .with_body("7")
+            .create_async()
+            .await;
+        let mut server = mockito::Server::new_async().await;
+        let location = format!("{}/height", target.url());
+        let _redirect = server
+            .mock("GET", "/blocks/tip/height")
+            .with_status(302)
+            .with_header("location", &location)
+            .create_async()
+            .await;
+
+        let client = new_esplora_client(&server.url())?;
+        assert_eq!(client.get_height().await?, 7);
+        height.assert_async().await;
+        Ok(())
+    }
 
     #[test]
     fn test_fee_rate_from_sat_per_vb_keeps_fraction() -> Result<()> {
